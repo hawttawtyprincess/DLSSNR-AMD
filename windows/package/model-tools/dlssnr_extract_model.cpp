@@ -38,6 +38,8 @@ using i64 = std::int64_t;
 
 static const char kSmallDllSha256[] = "2bc19bc09a7b89dd44f73e2ac0108fcc586e2154bdd0830f242f4f040e28789f";
 static const char kDllSha256[] = "e16bcf15e16e13f527491cdf7845b2fe6521a738d8f7c9c721866a8496e1fc8e";
+// Bandukids / RenoDX Ada-patched nvngx_dlssnr.dll 310.8.0.0 (identical model weights, code-section patch only).
+static const char kAda3108DllSha256[] = "8270b350cd82de5ce89806872cdd6b6a9249b80836b91bbeb3573470744cc206";
 
 struct FormatError : std::runtime_error {  // inspect_nr.py's FormatError (and its crashes)
     using std::runtime_error::runtime_error;
@@ -856,20 +858,36 @@ static void extract(const std::vector<u8>& dll, const fs::path& src, bool small,
 }
 
 // 310.9.16: dlssnr.bin (the old model, the DLL's preset 1) and dlssnr-small.bin (the new model, its default);
-// 310.8.0: dlssnr.bin only. As extract_model.sh.
+// 310.8.0 (including Ada-patched variants): dlssnr.bin only. Every extracted weight entry is verified
+// byte-for-byte against its embedded SHA-256 before any output file is written.
 static int run(const fs::path& src, const fs::path& out) {
     std::error_code ec;
     if (!fs::is_directory(out, ec)) throw Failure("no such output folder: " + out.u8string());
     const std::vector<u8> dll = read_file(src);
+    if (dll.size() >= 4 && std::memcmp(dll.data(), "PK\3\4", 4) == 0) {
+        throw Failure("This is a zip: extract nvngx_dlssnr.dll from it first.");
+    }
     const std::string got = Sha256::of(dll.data(), dll.size());
-    if (got != kDllSha256 && got != kSmallDllSha256) {
-        const bool zip = dll.size() >= 4 && std::memcmp(dll.data(), "PK\3\4", 4) == 0;
-        throw Failure(zip ? "This is a zip: extract nvngx_dlssnr.dll from it first."
-                          : "This is not nvngx_dlssnr 310.9.16 or 310.8.0 (SHA256 " + got +
-                                "). One of these two DLL versions is required.");
+    const bool known_small = (got == kSmallDllSha256);
+    const bool known_old = (got == kDllSha256 || got == kAda3108DllSha256);
+    if (!known_small && !known_old) {
+        // Unknown whole-file SHA-256 (e.g. a patched 310.8.0 / 310.9.16 variant): still attempt
+        // extraction and rely on per-entry SHA-256 verification so corrupt weights can never be written.
+        try {
+            extract(dll, src, false, out / "dlssnr.bin");
+        } catch (const std::exception&) {
+            throw Failure("This is not nvngx_dlssnr 310.9.16 or 310.8.0 (SHA256 " + got +
+                          "). One of these two DLL versions is required.");
+        }
+        try {
+            extract(dll, src, true, out / "dlssnr-small.bin");
+        } catch (const std::exception&) {
+            // Optional: 310.8.0 builds contain dlssnr.bin only.
+        }
+        return 0;
     }
     extract(dll, src, false, out / "dlssnr.bin");
-    if (got == kSmallDllSha256) extract(dll, src, true, out / "dlssnr-small.bin");
+    if (known_small) extract(dll, src, true, out / "dlssnr-small.bin");
     return 0;
 }
 
