@@ -21,6 +21,7 @@ lists the differences (exit 1 if any).
 """
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -34,6 +35,7 @@ RUNTIME_VARIANTS = {'runtime_transfer_store': ('runtime_transfer', ['NR_STORE_NA
 MOTION = ['motion_luma', 'motion_estimate']
 
 
+GLSLANG = os.environ.get('NR_GLSLANG') or str(R / 'toolchain/glslang/bin/glslang')
 QUAD = True   # --no-quad: the pair loops as written (A/B)
 # The sources whose pipelines are unrolled (unroll_glsl.py) before glslang: fswin_t (LLPC spills the arrays its rolled
 # loops index), and ffwd3_t, attn and vit_attn, so that no loop indexes an array of cooperative matrices with its
@@ -44,7 +46,7 @@ UNROLLED = {'fswin_t.comp', 'ffwd3_t.comp', 'attn.comp', 'vit_attn.comp'}
 def glslang(arch, src, defines, out, unroll=False, network=False):
     if unroll or (network and QUAD):
         pre = out.with_suffix('.pre.comp')
-        r = subprocess.run([str(R / 'toolchain/glslang/bin/glslang'), '-E', '-I' + str(R / 'windows/shaders' / arch / 'include'),
+        r = subprocess.run([GLSLANG, '-E', '-I' + str(R / 'windows/shaders' / arch / 'include'),
                             '-I' + str(R / 'windows/shaders/passes/include')] + ['-D' + d for d in defines] + [str(src)],
                            capture_output=True, text=True)
         if r.returncode:
@@ -57,7 +59,7 @@ def glslang(arch, src, defines, out, unroll=False, network=False):
             subprocess.run([sys.executable, str(R / 'windows/build/unroll_glsl.py'), str(pre), str(pre)],
                            check=True, stdout=subprocess.DEVNULL)
         src, defines = pre, []
-    cmd = [str(R / 'toolchain/glslang/bin/glslang'), '-V', '--target-env', 'vulkan1.3',
+    cmd = [GLSLANG, '-V', '--target-env', 'vulkan1.3',
            '-I' + str(R / 'windows/shaders' / arch / 'include'), '-I' + str(R / 'windows/shaders/passes/include')]
     cmd += ['-D' + d for d in defines] + [str(src), '-o', str(out)]
     r = subprocess.run(cmd, capture_output=True, text=True)
@@ -78,7 +80,7 @@ def main():
                     help='keep the pair quantisation loops (windows/build/quad_quant_glsl.py off)')
     a = ap.parse_args()
     global QUAD
-    QUAD = not a.no_quad
+    QUAD = not a.no_quad and a.arch != 'rdna3'   # the FP8 pair-conversion rewrite does not apply to FP16
     table = json.loads((R / 'windows/shaders' / a.arch / 'pipelines.json').read_text())
     out = a.out or R / 'build/windows' / a.arch / 'network'
     if out.exists():

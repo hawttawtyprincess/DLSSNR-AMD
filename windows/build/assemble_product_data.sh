@@ -24,6 +24,14 @@ for f in accumulation.txt swin-bias-storage.txt coherent-act.txt shader-constant
 done
 cp -- "$NR_PRODUCT_SPV"/runtime/* "$dst/shaders/runtime/"
 cp -- "$NR_PRODUCT_SPV"/temporal/* "$dst/shaders/temporal/"
+# The RDNA3 FP16 network, picked at run time by nr_runtime.cpp on a device without FP8 WMMA.
+mkdir -p -- "$dst/shaders/rdna3/temporal"
+python3 windows/build/build_network.py rdna3 --out build/windows/rdna3/network > /dev/null
+cp -- build/windows/rdna3/network/g_*.spv "$dst/shaders/rdna3/"
+for f in accumulation.txt swin-bias-storage.txt coherent-act.txt shader-constants.txt; do
+    cp -- "build/windows/rdna3/network/$f" "$dst/shaders/rdna3/"
+done
+cp -- build/windows/rdna3/network/temporal/* "$dst/shaders/rdna3/temporal/"
 bash windows/build/build_renodx.sh "$dst/shaders/renodx" > /dev/null   # the RenoDX-style option
 cp -- windows/shaders/renodx/LICENSE "$dst/shaders/renodx/RenoDX-LICENSE.txt"
 
