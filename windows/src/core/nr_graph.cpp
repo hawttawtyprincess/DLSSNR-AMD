@@ -2045,9 +2045,15 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
     WeightBlob wblob(arena_probe);
     g_noise_jobs.clear();   // this lowering's own; the arena probe ran its own before
     auto put = [&](const std::vector<uint8_t>& v, size_t a) { return wblob.append(v.data(), v.size(), a); };
+    auto put_wgt_bytes = [&](const uint8_t* src, size_t rows, size_t K) -> std::vector<uint8_t> {
+        if (!fp16_weights) return tin::tile_blocked(src, rows, K);
+        const auto h = tin::tile_blocked_f16(src, rows, K);
+        std::vector<uint8_t> b(h.size() * 2);
+        if (!b.empty()) std::memcpy(b.data(), h.data(), b.size());
+        return b;
+    };
     auto put_wgt = [&](const uint8_t* src, size_t rows, size_t K) -> uint32_t {
-        if (fp16_weights) return uint32_t(put(tin::tile_blocked_f16(src, rows, K), 256) / 2);
-        return uint32_t(put(tin::tile_blocked(src, rows, K), 256));
+        return uint32_t(put(put_wgt_bytes(src, rows, K), 256) / elem_bytes);
     };
     uint32_t act_lut_off = 0;
     if (math_profile >= 1) {
@@ -3239,15 +3245,9 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
             // tensors are contiguous per group and the offsets are the bases.
             std::vector<uint8_t> ab, q0b, q2b;
             for (size_t g = 0; g < FF_GROUPS; ++g) {
-                const std::vector<uint8_t> ta = fp16_weights
-                    ? tin::tile_blocked_f16(&A[g * FF_R * FF_K], FF_R, FF_K)
-                    : tin::tile_blocked(&A[g * FF_R * FF_K], FF_R, FF_K);
-                const std::vector<uint8_t> t0 = fp16_weights
-                    ? tin::tile_blocked_f16(&Q0[g * FF_J * FF_R], FF_J, FF_R)
-                    : tin::tile_blocked(&Q0[g * FF_J * FF_R], FF_J, FF_R);
-                const std::vector<uint8_t> t2 = fp16_weights
-                    ? tin::tile_blocked_f16(&Q2[g * FF_OUT * FF_J], FF_OUT, FF_J)
-                    : tin::tile_blocked(&Q2[g * FF_OUT * FF_J], FF_OUT, FF_J);
+                const std::vector<uint8_t> ta = put_wgt_bytes(&A[g * FF_R * FF_K], FF_R, FF_K);
+                const std::vector<uint8_t> t0 = put_wgt_bytes(&Q0[g * FF_J * FF_R], FF_J, FF_R);
+                const std::vector<uint8_t> t2 = put_wgt_bytes(&Q2[g * FF_OUT * FF_J], FF_OUT, FF_J);
                 ab.insert(ab.end(), ta.begin(), ta.end());
                 q0b.insert(q0b.end(), t0.begin(), t0.end());
                 q2b.insert(q2b.end(), t2.begin(), t2.end());
