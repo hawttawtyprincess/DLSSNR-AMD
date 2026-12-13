@@ -83,7 +83,6 @@ VkResult VKAPI_PTR hooked_enumerate_physical_devices(VkInstance instance, uint32
 // know) leaves the call exactly as the game made it, and so does a device that then fails to create.
 const char* const kNetworkExtensions[] = {
     VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME,
-    VK_EXT_SHADER_FLOAT8_EXTENSION_NAME,
     VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME,
 };
 
@@ -96,6 +95,8 @@ struct Augmented {
 
 // Straight from vulkan-1.dll: the DLL's own vk* entry points are resolved later than this runs.
 PFN_vkEnumerateDeviceExtensionProperties enumerate_extensions = nullptr;
+PFN_vkGetPhysicalDeviceFeatures2 get_features2 = nullptr;
+PFN_vkGetInstanceProcAddr get_instance_proc_addr = nullptr;
 
 bool augment(VkPhysicalDevice physical, const VkDeviceCreateInfo* info, Augmented* a) {
     uint32_t n = 0;
@@ -119,12 +120,32 @@ bool augment(VkPhysicalDevice physical, const VkDeviceCreateInfo* info, Augmente
             return false;
         }
     }
+    VkInstance inst{};
+    {
+        std::lock_guard<std::mutex> guard(lock);
+        inst = seen.instance;
+    }
+    bool enable_fp8 = false;
+    if (get_features2) {
+        const nr::vk::BackendProbe probe = nr::vk::probe_backend(
+            inst, physical, enumerate_extensions, get_features2, get_instance_proc_addr);
+        if (probe.arch == nr::vk::BackendArch::None) {
+            log("[nr] device features left as the game asked: GPU lacks cooperative matrix FP8/FP16 support");
+            return false;
+        }
+        enable_fp8 = probe.arch == nr::vk::BackendArch::RDNA4_FP8;
+    } else {
+        for (const auto& h : have)
+            if (std::strcmp(h.extensionName, VK_EXT_SHADER_FLOAT8_EXTENSION_NAME) == 0) enable_fp8 = true;
+    }
     a->extensions.assign(info->ppEnabledExtensionNames,
                          info->ppEnabledExtensionNames + info->enabledExtensionCount);
     for (const char* e : kNetworkExtensions)
         if (!listed(e, a->extensions.data(), a->extensions.size())) a->extensions.push_back(e);
+    if (enable_fp8 && !listed(VK_EXT_SHADER_FLOAT8_EXTENSION_NAME, a->extensions.data(), a->extensions.size()))
+        a->extensions.push_back(VK_EXT_SHADER_FLOAT8_EXTENSION_NAME);
     a->features = std::make_unique<nr::DeviceFeatures>(info->pNext);
-    a->features->enable();
+    a->features->enable(enable_fp8);
     auto* w = a->features->get<VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR>(
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR);
     w->workgroupMemoryExplicitLayout = w->workgroupMemoryExplicitLayout8BitAccess =
@@ -212,6 +233,10 @@ bool install() {
     if (!vulkan) return false;   // not a Vulkan game; nothing to watch
     enumerate_extensions = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
         GetProcAddress(vulkan, "vkEnumerateDeviceExtensionProperties"));
+    get_features2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
+        GetProcAddress(vulkan, "vkGetPhysicalDeviceFeatures2"));
+    get_instance_proc_addr = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
+        GetProcAddress(vulkan, "vkGetInstanceProcAddr"));
     struct { const char* name; void* detour; void** original; } entries[] = {
         {"vkCreateInstance", reinterpret_cast<void*>(&hooked_create_instance),
          reinterpret_cast<void**>(&real_create_instance)},

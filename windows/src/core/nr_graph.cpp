@@ -1452,6 +1452,28 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
     }
     const bool swin_bias_f16 = swin_bias_storage == "fp16";
     std::printf("Swin position bias storage: %s; FP32 logit addition\n", swin_bias_storage.c_str());
+    bool fp16_weights = false;
+    {
+        const std::string mpath = spv_dir + "/shader-constants.txt";
+        std::ifstream mf(mpath);
+        if (mf) {
+            try {
+                const auto built_early = nr::detail::read_shader_manifest(mf);
+                if (built_early.count("fp16_weights")) fp16_weights = built_early.at("fp16_weights") != 0;
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "%s: %s\n", mpath.c_str(), e.what());
+                return 1;
+            }
+        }
+    }
+    if (!arena_probe && ctx.device && ctx.backend != nr::vk::BackendArch::None &&
+        fp16_weights != (ctx.backend == nr::vk::BackendArch::RDNA3_FP16)) {
+        std::fprintf(stderr, "backend/shader mismatch: device is %s but %s/shader-constants.txt has fp16_weights=%d\n",
+                     nr::vk::backend_name(ctx.backend), spv_dir.c_str(), int(fp16_weights));
+        return 1;
+    }
+    const size_t elem_bytes = fp16_weights ? 2u : 1u;
+    auto act_off = [&](int key) -> uint32_t { return uint32_t(voff[key] / elem_bytes); };
     const uint32_t repeats = uint32_t(std::atoi(arg(argc, argv, "--repeats", "1")));
     const uint32_t warm = uint32_t(std::atoi(arg(argc, argv, "--warmup", "0")));
     // ---- scoring against NVIDIA's own capture ------------------------------
@@ -1609,20 +1631,20 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
             const size_t OT = host_boundary ? pad8(extent.first)*pad8(extent.second)
                                            : size_t(s.gx)*8*size_t(s.gy)*8;
             vsize[pool_key(s.block)] = std::max(vsize[pool_key(s.block)],
-                                                size_t(s.tokens) * size_t(s.co) * (host_boundary ? 2 : 1));
-            vsize[ups_key(s.block)] = std::max(vsize[ups_key(s.block)], OT * size_t(s.co) * (host_boundary && s.co == 32 ? 2 : 1));
-            vsize[k] = std::max(vsize[k], OT * size_t(s.co));
+                                                size_t(s.tokens) * size_t(s.co) * (host_boundary ? 2 : elem_bytes));
+            vsize[ups_key(s.block)] = std::max(vsize[ups_key(s.block)], OT * size_t(s.co) * (host_boundary && s.co == 32 ? 2 : elem_bytes));
+            vsize[k] = std::max(vsize[k], OT * size_t(s.co) * elem_bytes);
             continue;
         }
         if (sh.fam == F_DS) {
             // tokens is the *input* count; the projected output is a quarter of
             // it and twice as wide, which is exactly the next block's shape.
             vsize[skip_key(s.block)] = std::max(vsize[skip_key(s.block)],
-                                                size_t(s.tokens) * size_t(s.C));
+                                                size_t(s.tokens) * size_t(s.C) * elem_bytes);
             vsize[pool_key(s.block)] = std::max(vsize[pool_key(s.block)],
-                                                size_t(s.tokens) / 4 * size_t(s.C));
+                                                size_t(s.tokens) / 4 * size_t(s.C) * elem_bytes);
             vsize[k] = std::max(vsize[k],
-                                ds_out_tokens(s, size_t(s.tokens) / 4) * size_t(sh.N));
+                                ds_out_tokens(s, size_t(s.tokens) / 4) * size_t(sh.N) * elem_bytes);
             // The pooled grid is stored padded to its reader's window grid, and
             // the pooling writes only the real pixels: the padding columns and
             // rows (and, where the reader has more tokens, the tail) are read as
@@ -1641,11 +1663,11 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
             // Four times the plan row's token count: this layer doubles.
             // **`sh.N`, not `s.C`.** The plan's C column for this row is 3 -
             // the image's colour channels - and the block's working width is 32.
-            if(host_boundary)vsize[pool_key(s.block)]=size_t(s.tokens)*size_t(sh.N);
+            if(host_boundary)vsize[pool_key(s.block)]=size_t(s.tokens)*size_t(sh.N)*elem_bytes;
             vsize[ups_key(s.block)] = std::max(vsize[ups_key(s.block)],
-                                               size_t(s.tokens) * 4 * size_t(sh.N) * (host_boundary ? 2 : 1));
+                                               size_t(s.tokens) * 4 * size_t(sh.N) * (host_boundary ? 2 : elem_bytes));
             vsize[k] = std::max(vsize[k], size_t(s.tokens) * 4 * size_t(sh.N)
-                                        * (host_boundary ? 2 : 1));
+                                        * (host_boundary ? 2 : elem_bytes));
         }
         if (s.type == "CCTinlayoutFusedPreBlockSwin1H") {
             // **`sh.N`, not `s.C`.** The plan's C column for this row is 3 -
@@ -1655,9 +1677,9 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
             // put after it: the adapter's own output came back at rms 242 with
             // 448s in it, which is what reading past a slot looks like.
             vsize[lift_key(s.block)] = std::max(vsize[lift_key(s.block)],
-                                                size_t(s.tokens) * size_t(sh.N) * (host_boundary ? 2 : 1));
+                                                size_t(s.tokens) * size_t(sh.N) * (host_boundary ? 2 : elem_bytes));
             vsize[skip_key(s.block)] = std::max(vsize[skip_key(s.block)],
-                                                size_t(s.tokens) * size_t(sh.N));
+                                                size_t(s.tokens) * size_t(sh.N) * elem_bytes);
             // **And its own output slot is the *pooled* one, a quarter of the
             // tokens.** Sized at the full resolution it was 66355200 B against
             // a 16711680 B capture, so `--seed-dir` rejected it every run and
@@ -1665,7 +1687,7 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
             // that was never seeded. The generic rule below cannot know: this
             // layer is a `_ds` that `shape_of` reports as a plain block.
             vsize[k] = std::max(vsize[k],
-                                ds_out_tokens(s, size_t(s.tokens) / 4) * size_t(sh.N));
+                                ds_out_tokens(s, size_t(s.tokens) / 4) * size_t(sh.N) * elem_bytes);
             continue;
         }
         if (host_boundary && sh.fam == F_DECUPS) {
@@ -1674,7 +1696,7 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
         }
         if (s.type == "CCVit1DQKV") vsize[pool_key(s.block)] = align(size_t(s.tokens),32)*3072*2;
         if (host_boundary && s.type == "CCSplitSwin16HProjPool") {
-            vsize[pool_key(s.block)] = pad4((s.H + 1) / 2) * pad4((s.W + 1) / 2) * 512;
+            vsize[pool_key(s.block)] = pad4((s.H + 1) / 2) * pad4((s.W + 1) / 2) * 512 * elem_bytes;
             // pad4's extra rows and columns are never written and are read as zero.
             overread[pool_key(s.block)] = std::max(overread[pool_key(s.block)], vsize[pool_key(s.block)]);
         }
@@ -1693,17 +1715,17 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
         // the C512 level are the only ones whose unwritten bytes change the
         // picture.
         if (host_boundary && s.type == "CCSplitSwin16HFinalHead")
-            overread[pool_key(s.block)] = std::max(overread[pool_key(s.block)], size_t(s.tokens) * 512);
+            overread[pool_key(s.block)] = std::max(overread[pool_key(s.block)], size_t(s.tokens) * 512 * elem_bytes);
         if (host_boundary && s.block == vit_first && s.layer == 0)
-            vsize[lift_key(vit_first)] = align(size_t(s.tokens),32) * 1024;
+            vsize[lift_key(vit_first)] = align(size_t(s.tokens),32) * 1024 * elem_bytes;
         if (host_boundary && s.block == vit_last && s.layer == vit_last_layer)
-            vsize[ups_key(vit_last)] = align(size_t(s.tokens),32) * 1024;
+            vsize[ups_key(vit_last)] = align(size_t(s.tokens),32) * 1024 * elem_bytes;
         // A partial ViT token tile still spans every channel group. M*C bytes
         // is insufficient for tile-blocked M when M is not 16-aligned. PTX
         // rounds its ViT domain to 32; preserve zero padding in separate slots.
         const size_t stored_tokens = s.type.rfind("CCVit1D",0)==0
             ? align(size_t(s.tokens),32) : size_t(s.tokens);
-        size_t n = stored_tokens * size_t(sh.fam == F_NONE ? s.co : sh.N);
+        size_t n = stored_tokens * size_t(sh.fam == F_NONE ? s.co : sh.N) * elem_bytes;
 #if NR_INT4
         // NR_I4_DIR: the contraction's and the projection's output also carry an int4 copy
         // (M x N/2 bytes, after the e4m3 tensor) for the next GEMM.
@@ -1961,14 +1983,15 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
         // The fused modes below name the arena policy explicitly: `--no-reuse`,
         // or `--reuse`, whose lifetimes are recorded from these same lowerings
         // (the hand-written reuse they used to exclude modelled none of them).
+        const bool wlayout_ok = weight_layout == 3 || (fp16_weights && weight_layout == 0);
         if(ups_fused_mode && (ups_fused_mode>2 || accumulation!="fp32" || !host_boundary ||
-            !(flag(argc,argv,"--no-reuse") || flag(argc,argv,"--reuse")) || weight_layout!=3 || math_profile!=3 ||
+            !(flag(argc,argv,"--no-reuse") || flag(argc,argv,"--reuse")) || !wlayout_ok || math_profile!=3 ||
             flag(argc,argv,"--ups-blend") || flag(argc,argv,"--ups-itiles") || flag(argc,argv,"--ups-itiles-gx"))) {
             std::fprintf(stderr,"upsample fusion requires standard FP32 host-boundary layout3/profile3 no-reuse\n");return 1;
         }
         if (built.count("qkv_fused_norm")) qkv_fused_norm = built.at("qkv_fused_norm");
         if (qkv_fused_norm && (qkv_fused_norm != 1 || accumulation != "fp32" ||
-            weight_layout != 3 || math_profile != 3 || !host_boundary ||
+            !wlayout_ok || math_profile != 3 || !host_boundary ||
             !(flag(argc,argv,"--no-reuse") || flag(argc,argv,"--reuse")))) {
             std::fprintf(stderr,"QKV fusion requires FP32 host-boundary layout3/profile3\n"); return 1;
         }
@@ -2022,6 +2045,10 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
     WeightBlob wblob(arena_probe);
     g_noise_jobs.clear();   // this lowering's own; the arena probe ran its own before
     auto put = [&](const std::vector<uint8_t>& v, size_t a) { return wblob.append(v.data(), v.size(), a); };
+    auto put_wgt = [&](const uint8_t* src, size_t rows, size_t K) -> uint32_t {
+        if (fp16_weights) return uint32_t(put(tin::tile_blocked_f16(src, rows, K), 256) / 2);
+        return uint32_t(put(tin::tile_blocked(src, rows, K), 256));
+    };
     uint32_t act_lut_off = 0;
     if (math_profile >= 1) {
         const auto& table = nr::detail::activation_lut_v1;
@@ -2091,9 +2118,9 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
 #else
 #define NR_HS_FOLDED(on, v) (v)
 #endif
-            p.e_off = uint32_t(put(tin::tile_blocked(
+            p.e_off = put_wgt(
                 load_e4m3_requantised(std::string(base) + ".mlp_expand.bin", size_t(H) * C).data(),
-                size_t(H), size_t(C)), 256));
+                size_t(H), size_t(C));
 #if NR_INT4
             // int4 mixed, NR_SWI4_DIR: the multi-head MLP's expansion on int4 (fswin_t NR_SWI4). Files
             // b<block>l<layer>.x.aq.bin (C (1/step, zero)) and the .ex recovery tables (i4_obtain); with .y.aq.bin and
@@ -2165,19 +2192,19 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
                 }
             }
 #endif
-            p.ct_off = uint32_t(put(tin::tile_blocked(
+            p.ct_off = put_wgt(
                 NR_HS_FOLDED(heads == 1, load_e4m3_requantised(std::string(base) + ".mlp_contract.bin", size_t(C) * Kc)).data(),
-                size_t(C), size_t(Kc)), 256));
-            p.qkv_off = uint32_t(put(tin::tile_blocked(
+                size_t(C), size_t(Kc));
+            p.qkv_off = put_wgt(
                 load_e4m3_requantised(std::string(base) + ".qkv.bin", size_t(3 * C) * C).data(),
-                size_t(3 * C), size_t(C)), 256));
-            p.op_off = uint32_t(put(tin::tile_blocked(
+                size_t(3 * C), size_t(C));
+            p.op_off = put_wgt(
                 load_e4m3_requantised(std::string(base) + ".attn_out_proj.bin", size_t(C) * C).data(),
-                size_t(C), size_t(C)), 256));
+                size_t(C), size_t(C));
             p.mid_off = heads > 1
-                ? uint32_t(put(tin::tile_blocked(
+                ? put_wgt(
                     NR_HS_FOLDED(true, load_e4m3_requantised(std::string(base) + ".mlp_mid.bin", size_t(C) * Hg)).data(),
-                    size_t(C), size_t(Hg)), 256))
+                    size_t(C), size_t(Hg))
                 : 0u;
             {
                 const std::vector<float> raw = load_f16(std::string(base) + ".attn_pos_bias.bin");
@@ -2257,12 +2284,12 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
             // layer's own input: the input is at half the resolution and twice
             // the width, and the projection, the replication and the skip blend
             // all happen before the block sees anything.
-            p.x_off = uint32_t(voff[
+            p.x_off = act_off(
                 sh.fam == F_UPS || s.type == "CCTinlayoutFusedPostBlockSwin1H"
                     ? ups_key(s.block)
                     : s.type == "CCTinlayoutFusedPreBlockSwin1H"
                         ? lift_key(s.block)
-                        : x_src(s)]);
+                        : x_src(s));
             // A `_ds` block writes its full-resolution result to the skip slot;
             // the pool and the projection below turn that into the block's
             // actual output. A plain block writes straight to it.
@@ -2271,10 +2298,10 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
             // skip slot and the pool turns it into the block's actual output.
             // That is the same three-slot shape every other downsample has, and
             // it is what stops the pool reading and writing one buffer.
-            p.o_off = uint32_t(voff[sh.fam == F_DS ||
-                                    s.type == "CCTinlayoutFusedPreBlockSwin1H"
-                                        ? skip_key(s.block)
-                                        : key_of(s.block, s.layer)]);
+            p.o_off = act_off(sh.fam == F_DS ||
+                              s.type == "CCTinlayoutFusedPreBlockSwin1H"
+                                  ? skip_key(s.block)
+                                  : key_of(s.block, s.layer));
             // **The tile row stride is the *unpadded* width, not the grid's.**
             // Probing `cc_tinlayout_fused_swin_1h_32_1_ds_fp8` with a single lit
             // input tile puts the output exactly where a stride of 135 tiles
@@ -2324,7 +2351,7 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
                 d.kern="fswinisolatedup"+std::to_string(C);
             if(host_boundary && s.type=="CCTinlayoutFusedPostBlockSwin1H")d.kern="fswinpost32";
             if (host_boundary && (pre || sh.fam==F_DS) && !flag(argc,argv,"--legacy-ds-quant")) {
-                p.pool_off=uint32_t(voff[pre ? key_of(s.block,s.layer) : pool_key(s.block)]);
+                p.pool_off=act_off(pre ? key_of(s.block,s.layer) : pool_key(s.block));
                 p.pool_tiles_x=pre ? tiles_of(s.H/2) : uint32_t(pad4((s.H+1)/2)/4);
                 p.pool_tiles_y=(p.tiles_y+1u)/2u;
                 d.kern=pre ? "fswinpreds32" : "fswinds"+std::to_string(C);
@@ -2343,7 +2370,7 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
                 // because its operand comes out of a texture.
                 pi.w_off = uint32_t(put(slurp(std::string(base) + ".input_lift.bin"),
                                         16)) / 2u;
-                pi.o_off = uint32_t(voff[lift_key(s.block)]);
+                pi.o_off = act_off(lift_key(s.block));
                 pi.tiles_x = tiles_of(s.H);
                 pi.W = uint32_t(s.H); pi.H = uint32_t(s.W);
                 pi.source_W = uint32_t(std::atoi(arg(argc, argv, "--source-width", "0")));
@@ -2498,8 +2525,8 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
                 // doubles C through a learned [2C][C]; this one does not.
                 Disp dp{&s};
                 PushPool pp{};
-                pp.x_off = uint32_t(voff[skip_key(s.block)]);
-                pp.o_off = uint32_t(voff[key_of(s.block, s.layer)]);
+                pp.x_off = act_off(skip_key(s.block));
+                pp.o_off = act_off(key_of(s.block, s.layer));
                 pp.tiles_x = g_grid_tiles ? uint32_t(s.gx) * 2u : tiles_of(s.H);
                 pp.tiles_y = g_grid_tiles ? uint32_t(s.gy) * 2u : tiles_of(s.W);
                 pp.otiles_x = tiles_of(s.H / 2);
@@ -2527,9 +2554,9 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
                 // NVIDIA comparison with matching texture/control parameters.
                 Disp dbl{&s};
                 PushUps pu{};
-                pu.p_off = uint32_t(voff[x_src(s)]);
-                pu.s_off = uint32_t(voff[skip_key(s.in1 >= 0 ? s.in1 : s.block)]);
-                pu.o_off = uint32_t(voff[ups_key(s.block)]);
+                pu.p_off = act_off(x_src(s));
+                pu.s_off = act_off(skip_key(s.in1 >= 0 ? s.in1 : s.block));
+                pu.o_off = act_off(ups_key(s.block));
                 pu.g_off = uint32_t(put_f16(std::vector<float>(
                     size_t(C), float(std::atof(arg(argc, argv, "--post-skip", "0"))))) / 2);
                 pu.tiles_x = tiles_of(2 * s.H);
@@ -2554,7 +2581,7 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
                     const Step* prev=nullptr;
                     for(const Step& q:plan)if(q.block==s.in0)prev=&q;
                     if(!prev){std::fprintf(stderr,"post block needs preceding extent\n");return 1;}
-                    PushUpsView pv{uint32_t(voff[x_src(s)]),uint32_t(voff[pool_key(s.block)]),
+                    PushUpsView pv{act_off(x_src(s)),act_off(pool_key(s.block)),
                         uint32_t(s.H*s.W),32,uint32_t(prev->H),uint32_t(prev->W),uint32_t(s.H),uint32_t(s.W)};
                     const bool identity = pv.W==pv.RW && pv.H==pv.RH &&
                         pv.W%4u==0u && pv.H%4u==0u && pv.M==pv.W*pv.H;
@@ -2589,7 +2616,7 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
                 PushImgOut po{};
                 po.w_off = uint32_t(put(slurp(std::string(base) + ".out_project.bin"),
                                         16)) / 2u;
-                po.x_off = uint32_t(voff[key_of(s.block, s.layer)]);
+                po.x_off = act_off(key_of(s.block, s.layer));
                 po.tiles_x = tiles_of(2 * s.H);
                 po.W = uint32_t(2 * s.H); po.H = uint32_t(2 * s.W);
                 if (const char* width=arg(argc, argv, "--source-width")) po.W=uint32_t(std::atoi(width));
@@ -2626,7 +2653,7 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
                 std::printf("Overall Intensity: requested=%g, GPU push=%g, mapping=%s\n",
                     nr_intensity,po.nr_intensity,host_boundary?"nr-delta-v1":"legacy diagnostic");
                 du.kern = "imgout";
-                if(host_boundary){du.kern="imgout16";po.x_off/=2u;}
+                if(host_boundary){du.kern="imgout16";po.x_off=uint32_t(voff[key_of(s.block,s.layer)]/2u);}
                 du.gx = (po.W + 7u) / 8u; du.gy = (po.H + 7u) / 8u; du.gz = 1;
                 du.push.resize(sizeof po);
                 std::memcpy(du.push.data(), &po, sizeof po);
@@ -2657,8 +2684,8 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
                     (!identity_view || flag(argc,argv,"--force-ups-view"));
                 if (ups_view && wide_ups_fused_mode!=3) {
                     Disp dv{&s};
-                    PushUpsView pv{uint32_t(voff[x_src(s)]),
-                                   uint32_t(voff[ups_key(s.block)]),
+                    PushUpsView pv{act_off(x_src(s)),
+                                   act_off(ups_key(s.block)),
                                    uint32_t(s.tokens), uint32_t(2 * C),
                                    uint32_t(s.H), uint32_t(s.W)};
                     // **When the view is a copy, the producer writes it.** With
@@ -2695,7 +2722,7 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
                             f.o_off = pv.o_off; std::memcpy(q.push.data(), &f, sizeof f);
                         }
                         const int vk = ups_key(s.block);
-                        overread[vk] = std::max(overread[vk], std::max(vsize[vk], size_t(pv.M) * pv.C));
+                        overread[vk] = std::max(overread[vk], std::max(vsize[vk], size_t(pv.M) * pv.C * elem_bytes));
                     } else {
                     dv.kern = "upsview";
                     dv.gx = (pv.M * (NR_UPSVIEW_VEC ? pv.C / 16u : pv.C) + 63u) / 64u; dv.gy = dv.gz = 1;
@@ -2723,18 +2750,17 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
                 // and should be `[C][2C]`. Square it is not, so the byte count
                 // cannot tell them apart - `--ups-transpose` measures it.
                 pg.w_off = flag(argc, argv, "--ups-transpose")
-                    ? uint32_t(put(tin::tile_blocked(
+                    ? put_wgt(
                           [&] {
                               std::vector<uint8_t> t(size_t(C) * size_t(2 * C));
                               for (size_t n = 0; n < size_t(C); ++n)
                                   for (size_t k = 0; k < size_t(2 * C); ++k)
                                       t[n * size_t(2 * C) + k] = rs[k * size_t(C) + n];
                               return t;
-                          }().data(), size_t(C), size_t(2 * C)), 256))
-                    : uint32_t(put(tin::tile_blocked(rs.data(), size_t(C),
-                                                     size_t(2 * C)), 256));
-                pg.x_off = uint32_t(voff[ups_view && wide_ups_fused_mode!=3 ? ups_key(s.block) : x_src(s)]);
-                pg.o_off = uint32_t(voff[pool_key(s.block)]);
+                          }().data(), size_t(C), size_t(2 * C))
+                    : put_wgt(rs.data(), size_t(C), size_t(2 * C));
+                pg.x_off = act_off(ups_view && wide_ups_fused_mode!=3 ? ups_key(s.block) : x_src(s));
+                pg.o_off = act_off(pool_key(s.block));
                 pg.M = uint32_t(s.tokens);
                 pg.N = uint32_t(C);
                 pg.K = uint32_t(2 * C);
@@ -2743,7 +2769,7 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
                 // resample's 64-wide N tile does not divide - hence a variant of
                 // its own at 16x32 rather than reusing `gemmds`.
                 dg.kern = host_boundary ? "gemmups16" : "gemmups";
-                if(host_boundary)pg.o_off/=2u;
+                if(host_boundary)pg.o_off=uint32_t(voff[pool_key(s.block)]/2u);
                 dg.gx = pg.M / 16u; dg.gy = pg.N / 32u; dg.gz = 1;
                 dg.push.resize(sizeof pg);
                 std::memcpy(dg.push.data(), &pg, sizeof pg);
@@ -2807,9 +2833,9 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
                                 s.block, s.layer, gn.size(), C);
                     gn.resize(size_t(C), 0.0f);
                 }
-                pu.p_off = uint32_t(voff[pool_key(s.block)]);
-                pu.s_off = uint32_t(voff[skip_key(s.in1 >= 0 ? s.in1 : s.block)]);
-                pu.o_off = uint32_t(voff[ups_key(s.block)]);
+                pu.p_off = act_off(pool_key(s.block));
+                pu.s_off = act_off(skip_key(s.in1 >= 0 ? s.in1 : s.block));
+                pu.o_off = act_off(ups_key(s.block));
                 pu.g_off = uint32_t(put_f16(std::vector<float>(gn.begin(),
                                                               gn.begin() + C)) / 2);
                 // **The output grid is the window grid, `2gx x 2gy`, not
@@ -2947,8 +2973,8 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
                 // one output tile: 8x8 pixels halve to 4x4, which is a tile.
                 Disp dp{&s};
                 PushPool pp{};
-                pp.x_off = uint32_t(voff[skip_key(s.block)]);
-                pp.o_off = uint32_t(voff[pool_key(s.block)]);
+                pp.x_off = act_off(skip_key(s.block));
+                pp.o_off = act_off(pool_key(s.block));
                 pp.tiles_x = g_grid_tiles ? uint32_t(s.gx) * 2u : tiles_of(s.H);
                 pp.tiles_y = g_grid_tiles ? uint32_t(s.gy) * 2u : tiles_of(s.W);
                 // **The half-resolution row is `pad4` tiles, not `tiles_of`.**
@@ -3006,10 +3032,9 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
                                  s.block, s.layer, rs.size(), 2 * C * C);
                     return 1;
                 }
-                pg.w_off = uint32_t(put(tin::tile_blocked(rs.data(), size_t(2 * C),
-                                                          size_t(C)), 256));
-                pg.x_off = uint32_t(voff[pool_key(s.block)]);
-                pg.o_off = uint32_t(voff[key_of(s.block, s.layer)]);
+                pg.w_off = put_wgt(rs.data(), size_t(2 * C), size_t(C));
+                pg.x_off = act_off(pool_key(s.block));
+                pg.o_off = act_off(key_of(s.block, s.layer));
                 pg.M = uint32_t(s.tokens / 4);
                 pg.N = uint32_t(2 * C);
                 pg.K = uint32_t(C);
@@ -3082,7 +3107,7 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
                 return 1;
             }
             PushGemm p{};
-            p.w_off = uint32_t(put(tin::tile_blocked(w.data(), N, K), 256));
+            p.w_off = put_wgt(w.data(), N, K);
             const std::vector<float> g = load_f16(std::string(base) + ".skip_weight.bin");
             if (g.size() < N) {
                 std::fprintf(stderr, "b%dl%d: skip_weight is %zu, need %zu\n",
@@ -3095,9 +3120,9 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
             for (size_t n = 0; n < N; ++n)
                 gd[(n / 16) * 256 + (n % 16) * 16 + (n % 16)] = gn[n];
             p.gd_off = uint32_t(put_f16(gd) / 2);
-            p.r_off = uint32_t(voff[skip_key(s.in1 >= 0 ? s.in1 : s.block)]);
-            p.x_off = uint32_t(voff[x_src(s)]);
-            p.o_off = uint32_t(voff[key_of(s.block, s.layer)]);
+            p.r_off = act_off(skip_key(s.in1 >= 0 ? s.in1 : s.block));
+            p.x_off = act_off(x_src(s));
+            p.o_off = act_off(key_of(s.block, s.layer));
             p.M = uint32_t(s.tokens);
             p.N = uint32_t(N);
             p.K = uint32_t(K);
@@ -3121,8 +3146,8 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
                 }
                 d.push.resize(sizeof p);std::memcpy(d.push.data(),&p,sizeof p);
                 disp.push_back(std::move(d));
-                PushDecoderUps pu{p.o_off,uint32_t(voff[key_of(s.in1,3)]),
-                    uint32_t(voff[key_of(s.block,s.layer)]),p.g_off,
+                PushDecoderUps pu{p.o_off,act_off(key_of(s.in1,3)),
+                    act_off(key_of(s.block,s.layer)),p.g_off,
                     uint32_t(prev->H),uint32_t(s.H),uint32_t(s.W)};
                 Disp up{&s};up.kern="decups";// NR_DECUPS_VEC=16: whole 4x4 token tiles take the tile form, anything
                 // else the shader's own per-element fallback - the same test on both sides.
@@ -3142,8 +3167,8 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
             // 2560 tokens where only 1980 are real, which is why these tensors
             // read 22-38% zero.
             PushVAttn p{};
-            p.x_off = uint32_t(voff[x_src(s)]);
-            p.o_off = uint32_t(voff[key_of(s.block, s.layer)]);
+            p.x_off = act_off(x_src(s));
+            p.o_off = act_off(key_of(s.block, s.layer));
             p.tokens = uint32_t(s.W) * uint32_t(s.H);
             // `--vattn-tokens` shortens the sequence, which is what running this
             // layer against the 1024-token oracle capture needs: the attention's
@@ -3214,21 +3239,24 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
             // tensors are contiguous per group and the offsets are the bases.
             std::vector<uint8_t> ab, q0b, q2b;
             for (size_t g = 0; g < FF_GROUPS; ++g) {
-                const std::vector<uint8_t> ta =
-                    tin::tile_blocked(&A[g * FF_R * FF_K], FF_R, FF_K);
-                const std::vector<uint8_t> t0 =
-                    tin::tile_blocked(&Q0[g * FF_J * FF_R], FF_J, FF_R);
-                const std::vector<uint8_t> t2 =
-                    tin::tile_blocked(&Q2[g * FF_OUT * FF_J], FF_OUT, FF_J);
+                const std::vector<uint8_t> ta = fp16_weights
+                    ? tin::tile_blocked_f16(&A[g * FF_R * FF_K], FF_R, FF_K)
+                    : tin::tile_blocked(&A[g * FF_R * FF_K], FF_R, FF_K);
+                const std::vector<uint8_t> t0 = fp16_weights
+                    ? tin::tile_blocked_f16(&Q0[g * FF_J * FF_R], FF_J, FF_R)
+                    : tin::tile_blocked(&Q0[g * FF_J * FF_R], FF_J, FF_R);
+                const std::vector<uint8_t> t2 = fp16_weights
+                    ? tin::tile_blocked_f16(&Q2[g * FF_OUT * FF_J], FF_OUT, FF_J)
+                    : tin::tile_blocked(&Q2[g * FF_OUT * FF_J], FF_OUT, FF_J);
                 ab.insert(ab.end(), ta.begin(), ta.end());
                 q0b.insert(q0b.end(), t0.begin(), t0.end());
                 q2b.insert(q2b.end(), t2.begin(), t2.end());
             }
-            p.a_off  = uint32_t(put(ab, 256));
-            p.q0_off = uint32_t(put(q0b, 256));
-            p.q2_off = uint32_t(put(q2b, 256));
-            p.x_off = uint32_t(voff[x_src(s)]);
-            p.o_off = uint32_t(voff[key_of(s.block, s.layer)]);
+            p.a_off  = uint32_t(put(ab, 256) / elem_bytes);
+            p.q0_off = uint32_t(put(q0b, 256) / elem_bytes);
+            p.q2_off = uint32_t(put(q2b, 256) / elem_bytes);
+            p.x_off = act_off(x_src(s));
+            p.o_off = act_off(key_of(s.block, s.layer));
             // **The domain is the tile grid, not the window grid.** NVIDIA's
             // store is `tile = row*(W/4) + 2*ctaid.x`, guarded by `row < H/4`
             // and `2*ctaid.x < W/4`, so it writes `tiles_of(H) * tiles_of(W)`
@@ -3264,7 +3292,7 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
                 std::fprintf(stderr, "b%dl%d: qkv is %zu B\n", s.block, s.layer, qkv.size());
                 return 1;
             }
-            p.w_off = uint32_t(put(tin::tile_blocked(qkv.data(), 1536, 512), 256));
+            p.w_off = put_wgt(qkv.data(), 1536, 512);
             {
                 const std::vector<float> raw = load_f16(std::string(base) + ".attn_pos_bias.bin");
                 std::vector<float> bias(16u * 4096u);
@@ -3283,8 +3311,8 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
                     std::memcpy(&sc[h], &tail[4 * h], 4);
                 p.s_off = uint32_t(put_f32(sc) / 4);
             }
-            p.x_off = uint32_t(voff[x_src(s)]);
-            p.o_off = uint32_t(voff[key_of(s.block, s.layer)]);
+            p.x_off = act_off(x_src(s));
+            p.o_off = act_off(key_of(s.block, s.layer));
             p.C = 512u;
             p.wins_x = uint32_t(s.gx);
             p.tiles_x = tiles_of(s.H);
@@ -3346,7 +3374,7 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
                         const int lowering_now = voff.step;
                         for (size_t i = 0; i < run.size(); ++i)
                             if (run[i] == it->s) voff.step = int(i);
-                        q.p_off = uint32_t(voff[lift_key(vit_first)]);
+                        q.p_off = act_off(lift_key(vit_first));
                         voff.step = lowering_now;
                         // PushRepack's W/H are passed as s.H/s.W: the repack's raster
                         // is s.H wide and s.W tall, so the fold uses the same.
@@ -3358,7 +3386,7 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
             }
             if (host_boundary && s.block == vit_first && s.layer == 0 && !in_folded) {
                 Disp rep{&s};
-                PushRepack p{uint32_t(voff[blk_out(vit_first - 1)]), uint32_t(voff[lift_key(vit_first)]),
+                PushRepack p{act_off(blk_out(vit_first - 1)), act_off(lift_key(vit_first)),
                              uint32_t(s.H), uint32_t(s.W), 1024, 0};
                 rep.kern = "repack"; rep.gx = (p.W * p.H * (NR_REPACK_VEC ? p.C / 16u : p.C) + 63) / 64;
                 rep.gy = rep.gz = 1; rep.push.resize(sizeof p);
@@ -3540,7 +3568,7 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
                     std::printf("b%dl%d: weight read as [K][N]\n", s.block, s.layer);
                 }
             }
-            p.w_off = uint32_t(put(tin::tile_blocked(w.data(), N, K), 256));
+            p.w_off = put_wgt(w.data(), N, K);
             if (resid) {
                 const std::vector<float> g = load_f16(std::string(base) + ".skip_weight.bin");
                 if (g.size() < N) {
@@ -3554,10 +3582,10 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
                 for (size_t n = 0; n < N; ++n)
                     gd[(n / 16) * 256 + (n % 16) * 16 + (n % 16)] = gn[n];
                 p.gd_off = uint32_t(put_f16(gd) / 2);
-                p.r_off = uint32_t(voff[r_src(s)]);
+                p.r_off = act_off(r_src(s));
             }
-            p.x_off = uint32_t(voff[x_src(s)]);
-            p.o_off = uint32_t(voff[key_of(s.block, s.layer)]);
+            p.x_off = act_off(x_src(s));
+            p.o_off = act_off(key_of(s.block, s.layer));
             p.M = uint32_t(M); p.N = uint32_t(N); p.K = uint32_t(K);
             p.W = uint32_t(s.W);
             // The wide tile is a **shader** constant - `NR_MTILE = NR_WM *
@@ -3615,7 +3643,7 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
                 std::filesystem::exists(spv_dir + "/g_gemmproj5.spv")) d.kern = "gemmproj5";
             if (host_boundary && s.type == "CCSplitSwin16HProjPool") {
                 d.kern = "gemmpool";
-                p.p_off = uint32_t(voff[pool_key(s.block)]);
+                p.p_off = act_off(pool_key(s.block));
                 p.W = uint32_t(s.H);
                 p.rows = uint32_t(s.W);
             }
@@ -3715,7 +3743,7 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
             const auto rec=slurp(record_path);
             std::vector<float> scales(32);
             std::memcpy(scales.data(),rec.data(),128);
-            PushQkvNorm pn{p.o_off,uint32_t(voff[key_of(s.block,s.layer)]),uint32_t(s.tokens),
+            PushQkvNorm pn{p.o_off,act_off(key_of(s.block,s.layer)),uint32_t(s.tokens),
                            uint32_t(put_f32(scales)/4)};
             if(qkv_fused_norm) {
                 if(p.N != 3072 || p.K != 1024) throw std::runtime_error("QKV fusion: unexpected QKV shape");
@@ -3776,7 +3804,7 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
             !slot_reading_diagnostic(argc, argv)) {
             PushGemm q{};
             std::memcpy(&q, d.push.data(), sizeof q);
-            q.o_off = uint32_t(voff[ups_key(vit_last)]);
+            q.o_off = act_off(ups_key(vit_last));
             q.W = uint32_t(s.H); q.rows = uint32_t(s.W);   // as the repack (see b031l0)
             std::memcpy(d.push.data(), &q, sizeof q);
             d.kern = "gemmprojt";
@@ -3785,7 +3813,7 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
         disp.push_back(std::move(d));
         if (host_boundary && s.block == vit_last && s.layer == vit_last_layer && !out_folded) {
             Disp rep{&s};
-            PushRepack p{uint32_t(voff[key_of(vit_last,vit_last_layer)]), uint32_t(voff[ups_key(vit_last)]),
+            PushRepack p{act_off(key_of(vit_last,vit_last_layer)), act_off(ups_key(vit_last)),
                          uint32_t(s.H), uint32_t(s.W), 1024, 1};
             rep.kern = "repack"; rep.gx = (p.W * p.H * (NR_REPACK_VEC ? p.C / 16u : p.C) + 63) / 64;
             rep.gy = rep.gz = 1; rep.push.resize(sizeof p);
@@ -5134,7 +5162,7 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
     // pre-coherent build's barrier minus an availability operation that this
     // part has no instruction for. `--no-inv-barrier` / `NR_INV_BARRIERS=0`
     // restores the full barrier.
-    runner.inv_barrier = !coherent_act;
+    runner.inv_barrier = !coherent_act && !fp16_weights;
     if (const char* env = std::getenv("NR_INV_BARRIERS"))
         if (*env) runner.inv_barrier = std::atoi(env) != 0;
     if (flag(argc, argv, "--inv-barrier")) runner.inv_barrier = true;

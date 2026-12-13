@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include "nr_backend.hpp"
 #include "nr_device_chain_sizes.hpp"
 
 namespace nr {
@@ -44,7 +45,7 @@ public:
         head = reinterpret_cast<VkBaseOutStructure*>(p);
         return p;
     }
-    void enable() {
+    void enable(bool enable_fp8 = true) {
         if (auto* f = find<VkPhysicalDeviceVulkan11Features>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES))
             f->storageBuffer16BitAccess = true;
         else get<VkPhysicalDevice16BitStorageFeatures>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES)->storageBuffer16BitAccess = true;
@@ -64,8 +65,10 @@ public:
             f->subgroupSizeControl = true;
         else get<VkPhysicalDeviceSubgroupSizeControlFeatures>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES)->subgroupSizeControl = true;
         get<VkPhysicalDeviceCooperativeMatrixFeaturesKHR>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR)->cooperativeMatrix = true;
-        auto* f = get<VkPhysicalDeviceShaderFloat8FeaturesEXT>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT);
-        f->shaderFloat8 = f->shaderFloat8CooperativeMatrix = true;
+        if (enable_fp8) {
+            auto* f = get<VkPhysicalDeviceShaderFloat8FeaturesEXT>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT);
+            f->shaderFloat8 = f->shaderFloat8CooperativeMatrix = true;
+        }
     }
 };
 } // namespace nr

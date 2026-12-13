@@ -1155,9 +1155,8 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
     // was not (a game's device made before we could add them) builds with the driver's compiler.
     if (!nr::binary::directory().empty() && !nr::binary::enabled(host.device))
         nr::binary::disable("the device was created without pipeline binaries");
-    const std::string aco = nr::binary::directory();
+    std::string aco = nr::binary::directory();
     const auto native_shaders = installed ? data / "shaders" : root / "build";
-    const auto network_shaders = !aco.empty() ? std::filesystem::path(aco) / "shaders" : native_shaders;
     // Shaders are read from inside the NR root, or from the ACO bundle when one is in use.
     const auto inside = [&](const std::filesystem::path& p) {
         for (const auto& base : {root, aco.empty() ? root : std::filesystem::canonical(aco)}) {
@@ -1253,6 +1252,17 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
     s.ctx.queue_lock = host.queue_lock; s.ctx.queue_unlock = host.queue_unlock;
     s.ctx.buffer_device_address = host.buffer_device_address;
     s.ctx.require_matrix_config();
+    const bool rdna3 = s.ctx.backend == nr::vk::BackendArch::RDNA3_FP16;
+    if (rdna3) {
+        nr::logf("[nr] Selected RDNA 3 FP16 cooperative matrix backend (ACO and INT4 disabled)");
+        if (!aco.empty()) {
+            aco.clear();
+            nr::binary::disable("RDNA 3 FP16 backend (ACO is RDNA 4 only)");
+        }
+    }
+    const auto network_shaders = rdna3
+        ? (installed ? data / "shaders/rdna3" : root / "build/windows/rdna3/network")
+        : (!aco.empty() ? std::filesystem::path(aco) / "shaders" : native_shaders);
 #if NR_INT4
     // int4_mixed ([Int4Mixed] in dlssnr-amd.ini; DLSSNR_INT4 wins over the ini, the caller's choice - the in-game
     // switch - over both). Installed, it needs dlssnr-amd/int4/ (shaders, quantisers, settings.txt), the weights the
@@ -1275,7 +1285,7 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
     // nothing in the environment reaches it; a development tree keeps reading the environment.
     std::map<std::string, std::string> int4_cfg;
     const std::filesystem::path i4root = data / "int4";
-    if (int4_env == "1") {
+    if (!rdna3 && int4_env == "1") {
         std::error_code ec;
         const char* missing = network == NetworkModel::Small ? "the small model has no int4 network"
             : !installed ? "not an installed tree"
@@ -1324,12 +1334,15 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
         const char* e = std::getenv("NR_ARENA_REUSE");
         return e && *e ? std::atoi(e) != 0 : kArenaReuseDefault;
     };
+    const auto cache_path = rdna3
+        ? (installed ? data / "pipeline-rdna3.cache" : root / "dlssnr-amd-rdna3.pipelinecache")
+        : (installed ? data / "pipeline.cache" : root / "dlssnr-amd.pipelinecache");
     std::vector<std::string> arguments = {"nr_runtime", "--plan", plan_name,
         "--unpacked", (installed ? data / "model" : root / "artifacts").string(),
         "--spv-dir", network_shaders.string(),
         "--host-boundary", arena_reuse() ? "--reuse" : "--no-reuse", "--source-width", std::to_string(mw),
         "--source-height", std::to_string(mh), "--accumulation", config.accumulation,
-        "--pipeline-cache", (installed ? data / "pipeline.cache" : root / "dlssnr-amd.pipelinecache").string()};
+        "--pipeline-cache", cache_path.string()};
 #if NR_INT4
     if (int4)   // the int4 network: its own shaders and its own pipeline cache
         for (size_t i = 0; i + 1 < arguments.size(); ++i) {
@@ -1672,7 +1685,8 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
         auto& t = impl_->temporal;
         // The temporal pre/post blocks are network kernels: the ACO bundle's own SPIR-V when it is in use.
         auto shaders = std::filesystem::canonical(temporal_config.shaders.empty()
-            ? (!aco.empty() ? std::filesystem::path(aco) / "shaders/temporal"
+            ? (rdna3 ? (installed ? data / "shaders/rdna3/temporal" : root / "build/windows/rdna3/network/temporal")
+               : !aco.empty() ? std::filesystem::path(aco) / "shaders/temporal"
                : installed ? data / "shaders/temporal" : root / "build/windows/rdna4/network/temporal")
             : std::filesystem::path(temporal_config.shaders));
 #if NR_INT4

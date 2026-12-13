@@ -12,6 +12,7 @@
 // allocate the same arenas out of device-local memory.
 #pragma once
 #include <vulkan/vulkan.h>
+#include "nr_backend.hpp"
 #include "nr_pipeline_binary.hpp"
 
 #include <cstdint>
@@ -70,6 +71,7 @@ struct Context {
     // a buffer_reference (vit_attn.comp NR_VBDA - LLPC's transposing global load). Set by create();
     // an adopted device says so through HostDevice::buffer_device_address.
     bool buffer_device_address = false;
+    nr::vk::BackendArch backend{nr::vk::BackendArch::None};
     std::string gpu_name, driver_name;
     bool device_local_host_visible = false;
     // A queue borrowed from a host API (vkd3d-proton, DXVK) is externally
@@ -117,7 +119,10 @@ struct Context {
         }
         if (!physical) throw std::runtime_error("RX 9070 XT (1002:7550) not found; set NR_GPU");
 
+        const nr::vk::BackendProbe probe = nr::vk::probe_backend(instance, physical);
+        backend = probe.arch;
         require_matrix_config();
+        const bool enable_fp8 = backend == nr::vk::BackendArch::RDNA4_FP8;
 
         VkPhysicalDeviceCooperativeMatrixFeaturesKHR coop{
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
@@ -127,12 +132,15 @@ struct Context {
         VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
         VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
         VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-        features.pNext = &coop; coop.pNext = &fp8; fp8.pNext = &f11; f11.pNext = &f12; f12.pNext = &f13;
+        features.pNext = &coop;
+        if (enable_fp8) { coop.pNext = &fp8; fp8.pNext = &f11; }
+        else { coop.pNext = &f11; }
+        f11.pNext = &f12; f12.pNext = &f13;
         vkGetPhysicalDeviceFeatures2(physical, &features);
         struct { bool have; const char* name; } required[] = {
             {bool(coop.cooperativeMatrix),            "cooperativeMatrix"},
-            {bool(fp8.shaderFloat8),                  "shaderFloat8"},
-            {bool(fp8.shaderFloat8CooperativeMatrix), "shaderFloat8CooperativeMatrix"},
+            {!enable_fp8 || bool(fp8.shaderFloat8),                  "shaderFloat8"},
+            {!enable_fp8 || bool(fp8.shaderFloat8CooperativeMatrix), "shaderFloat8CooperativeMatrix"},
             {bool(f12.storageBuffer8BitAccess),       "storageBuffer8BitAccess"},
             {bool(f12.shaderFloat16),                 "shaderFloat16"},
             {bool(f12.shaderInt8),                    "shaderInt8"},
@@ -171,7 +179,9 @@ struct Context {
         // the first one. It is here for `--storage-barrier`, which says
         // "storage buffer" where the legacy mask can only say "shader read".
         f13.synchronization2 = VK_TRUE;
-        coop.pNext = &fp8; fp8.pNext = &f11; f11.pNext = &f12; f12.pNext = &f13;
+        if (enable_fp8) { coop.pNext = &fp8; fp8.pNext = &f11; }
+        else { coop.pNext = &f11; }
+        f11.pNext = &f12; f12.pNext = &f13;
 
         VkPhysicalDeviceSubgroupSizeControlProperties sg{
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
@@ -216,12 +226,12 @@ struct Context {
         wml.pNext = nullptr;
         wml.workgroupMemoryExplicitLayoutScalarBlockLayout = VK_FALSE;
         if (have_wml) f13.pNext = &wml;
-        const char* exts[] = {VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME,
-                              VK_EXT_SHADER_FLOAT8_EXTENSION_NAME,
-                              VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME};
+        std::vector<const char*> ext_list;
+        ext_list.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+        if (enable_fp8) ext_list.push_back(VK_EXT_SHADER_FLOAT8_EXTENSION_NAME);
+        if (have_wml) ext_list.push_back(VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME);
         VkDeviceCreateInfo di{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
         di.pNext = &coop; di.queueCreateInfoCount = 1; di.pQueueCreateInfos = &qi;
-        std::vector<const char*> ext_list(exts, exts + (have_wml ? 3 : 2));
         // Our pipelines ask for no robust buffer / image access (Kernel::create); the feature that allows it.
         VkPhysicalDevicePipelineRobustnessFeaturesEXT prf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_FEATURES_EXT};
         {
@@ -301,6 +311,11 @@ struct Context {
             if (why) *why = n;
             return false;
         };
+        const nr::vk::BackendProbe probe = nr::vk::probe_backend(instance, physical);
+        backend = probe.arch;
+        if (backend == nr::vk::BackendArch::None)
+            return no("VK_KHR_cooperative_matrix (16x16x16 FP8 or FP16)");
+        const bool want_fp8 = backend == nr::vk::BackendArch::RDNA4_FP8;
         VkPhysicalDeviceCooperativeMatrixFeaturesKHR c{
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
         VkPhysicalDeviceShaderFloat8FeaturesEXT f8{
@@ -317,14 +332,17 @@ struct Context {
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR};
         VkPhysicalDevicePipelineRobustnessFeaturesEXT prf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_FEATURES_EXT};
         VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-        f2.pNext = &c; c.pNext = &f8; f8.pNext = &v11; v11.pNext = &v12; v12.pNext = &v13; v13.pNext = &wml; wml.pNext = &prf;
+        f2.pNext = &c;
+        if (want_fp8) { c.pNext = &f8; f8.pNext = &v11; }
+        else { c.pNext = &v11; }
+        v11.pNext = &v12; v12.pNext = &v13; v13.pNext = &wml; wml.pNext = &prf;
         vkGetPhysicalDeviceFeatures2(physical, &f2);
         // DXVK and vkd3d-proton create their devices with robustBufferAccess2 and without this feature; RADV
         // compiles a pipeline by its own VkPipelineRobustnessCreateInfo whether or not the device enabled it.
         pipeline_robustness = prf.pipelineRobustness;
         if (!c.cooperativeMatrix)             return no("cooperativeMatrix");
-        if (!f8.shaderFloat8)                 return no("shaderFloat8");
-        if (!f8.shaderFloat8CooperativeMatrix) return no("shaderFloat8CooperativeMatrix");
+        if (want_fp8 && !f8.shaderFloat8)     return no("shaderFloat8");
+        if (want_fp8 && !f8.shaderFloat8CooperativeMatrix) return no("shaderFloat8CooperativeMatrix");
         if (!v11.storageBuffer16BitAccess)    return no("storageBuffer16BitAccess");
         if (!v12.storageBuffer8BitAccess)     return no("storageBuffer8BitAccess");
         if (!v12.shaderFloat16)               return no("shaderFloat16");
@@ -435,10 +453,12 @@ struct Context {
         return e;
     }
 
-    // The FP8 configuration the whole port rests on. Asserting it here means a
+    // The FP8 or FP16 configuration the port rests on. Asserting it here means a
     // driver that quietly stops reporting it fails at startup with a name,
     // rather than in a kernel with wrong numbers.
     void require_matrix_config() const {
+        if (backend == nr::vk::BackendArch::None)
+            throw std::runtime_error("no supported VK_KHR_cooperative_matrix 16x16x16 FP8 or FP16 subgroup config");
         auto query = reinterpret_cast<PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR>(
             vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR"));
         if (!query) throw std::runtime_error("vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR absent");
@@ -447,6 +467,19 @@ struct Context {
         std::vector<VkCooperativeMatrixPropertiesKHR> p(
             n, {VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR});
         NRVK_CHECK(query(physical, &n, p.data()));
+        if (backend == nr::vk::BackendArch::RDNA3_FP16) {
+            for (const auto& m : p)
+                if (m.MSize == 16 && m.NSize == 16 && m.KSize == 16 &&
+                    m.scope == VK_SCOPE_SUBGROUP_KHR &&
+                    m.AType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                    m.BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                    m.CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                    m.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR && !m.saturatingAccumulation) {
+                    nr::logf("[nr] Cooperative matrix backend: RDNA3_FP16 (16x16x16 FP16->FP32, Wave32)");
+                    return;
+                }
+            throw std::runtime_error("fp16 x fp16 -> fp32 16x16x16 subgroup config not reported");
+        }
         for (const auto& m : p)
             if (m.MSize == 16 && m.NSize == 16 && m.KSize == 16 &&
                 m.scope == VK_SCOPE_SUBGROUP_KHR &&

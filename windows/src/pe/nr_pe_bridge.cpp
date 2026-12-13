@@ -1,4 +1,5 @@
 #include "nr_pe_bridge.hpp"
+#include "nr_backend.hpp"
 #include "nr_pipeline_binary.hpp"
 
 #include "nr_pe_log.hpp"
@@ -49,7 +50,6 @@ std::atomic<VkDevice> g_own_device{VK_NULL_HANDLE};
 
 const char* const kRequiredExtensions[] = {
     VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME,
-    VK_EXT_SHADER_FLOAT8_EXTENSION_NAME,
     VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME,
     VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME,
     VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME,
@@ -220,7 +220,14 @@ bool Device::create(const LUID& luid, std::string* why) {
             return false;
         }
     }
+    const nr::vk::BackendProbe probe = nr::vk::probe_backend(instance_, physical_);
+    if (probe.arch == nr::vk::BackendArch::None) {
+        *why = std::string(chosen.deviceName) + " lacks VK_KHR_cooperative_matrix 16x16x16 FP8/FP16 support";
+        return false;
+    }
+    const bool enable_fp8 = probe.arch == nr::vk::BackendArch::RDNA4_FP8;
     std::vector<const char*> extensions(std::begin(kRequiredExtensions), std::end(kRequiredExtensions));
+    if (enable_fp8) extensions.push_back(VK_EXT_SHADER_FLOAT8_EXTENSION_NAME);
     bool robustness_ext = false;
     for (const auto& h : have) {
         if (std::strcmp(h.extensionName, VK_KHR_WIN32_KEYED_MUTEX_EXTENSION_NAME) == 0) keyed_mutex_ = true;
@@ -242,13 +249,16 @@ bool Device::create(const LUID& luid, std::string* why) {
     // when the GPU offers pipeline robustness; on our own device the feature is then enabled with it.
     VkPhysicalDevicePipelineRobustnessFeaturesEXT prf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_FEATURES_EXT};
     VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-    q.pNext = &coop; coop.pNext = &fp8; fp8.pNext = &f11; f11.pNext = &f12; f12.pNext = &f13; f13.pNext = &wml;
+    q.pNext = &coop;
+    if (enable_fp8) { coop.pNext = &fp8; fp8.pNext = &f11; }
+    else { coop.pNext = &f11; }
+    f11.pNext = &f12; f12.pNext = &f13; f13.pNext = &wml;
     wml.pNext = &prf;
     vkGetPhysicalDeviceFeatures2(physical_, &q);
     struct { bool have; const char* name; } required[] = {
         {bool(coop.cooperativeMatrix), "cooperativeMatrix"},
-        {bool(fp8.shaderFloat8), "shaderFloat8"},
-        {bool(fp8.shaderFloat8CooperativeMatrix), "shaderFloat8CooperativeMatrix"},
+        {!enable_fp8 || bool(fp8.shaderFloat8), "shaderFloat8"},
+        {!enable_fp8 || bool(fp8.shaderFloat8CooperativeMatrix), "shaderFloat8CooperativeMatrix"},
         {bool(f11.storageBuffer16BitAccess), "storageBuffer16BitAccess"},
         {bool(f12.storageBuffer8BitAccess), "storageBuffer8BitAccess"},
         {bool(f12.shaderFloat16), "shaderFloat16"},
@@ -279,7 +289,9 @@ bool Device::create(const LUID& luid, std::string* why) {
     wml = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR};
     wml.workgroupMemoryExplicitLayout = wml.workgroupMemoryExplicitLayout8BitAccess =
         wml.workgroupMemoryExplicitLayout16BitAccess = VK_TRUE;
-    coop.pNext = &fp8; fp8.pNext = &f11; f11.pNext = &f12; f12.pNext = &f13; f13.pNext = &wml;
+    if (enable_fp8) { coop.pNext = &fp8; fp8.pNext = &f11; }
+    else { coop.pNext = &f11; }
+    f11.pNext = &f12; f12.pNext = &f13; f13.pNext = &wml;
     const bool robustness = robustness_ext && prf.pipelineRobustness;
     prf = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_FEATURES_EXT};
     if (robustness) {
