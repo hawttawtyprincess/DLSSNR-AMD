@@ -22,8 +22,10 @@ def main():
              "DLSSNR-AMD-LICENSE.txt": (ROOT / "LICENSE").read_bytes(),
              "DLSSNR-AMD-THIRD_PARTY.md": (ROOT / "THIRD_PARTY.md").read_bytes()}
     ini = (release / "dlssnr-amd.ini").read_text(encoding="utf-8-sig")
-    ini, n = re.subn(r"(?m)^Model\s*=.*$", "Model = CC_SMALL_FP8_OPTIMIZED", ini)
-    assert n == 1, "one [Network] Model line"
+    # LocalTone 0: at 1 the network lights small bright lights differently each frame, and the title's lit windows flicker.
+    for key, value in (("Model", " = CC_SMALL_FP8_OPTIMIZED"), ("LocalTone", "=0.000")):
+        ini, n = re.subn(rf"(?m)^{key}\s*=.*$", key + value, ini)
+        assert n == 1, f"one {key} line"
     files["dlssnr-amd.ini"] = ini.encode()
     for p in sorted(release.glob("*/*.delta")):
         files["model-tools/" + p.name] = p.read_bytes()
